@@ -34,5 +34,5 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Oculus-windows-exe
-          path: src-tauri/target/release/oculus.exe
+          path: src-tauri/target/release/Oculus.exe
           if-no-files-found: error
