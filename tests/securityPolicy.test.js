@@ -39,6 +39,8 @@ test("the webview receives only recorder subscription, titlebar and folder-picke
     "core:event:allow-unlisten",
     "core:window:allow-start-dragging",
     "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-is-maximized",
     "core:window:allow-minimize",
     "dialog:allow-open",
   ]));

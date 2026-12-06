@@ -27,9 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture::gpu::Gpu;
 use crate::capture::wgc::{self, Target};
-use crate::error::{msg, Result};
+use crate::error::{msg, Result, ResultContext};
 use crate::sources::{monitor_at_cursor, monitor_info};
-use crate::util::{com_init, Mta};
+use crate::util::{ComScope, Mta};
 
 pub struct Pick {
     pub monitor: isize,
@@ -91,6 +91,13 @@ thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
+struct OverlayState;
+impl Drop for OverlayState {
+    fn drop(&mut self) {
+        STATE.with(|state| state.borrow_mut().take());
+    }
+}
+
 /// Blocks the calling thread (runs its own message loop). Ok(None) = cancelled.
 pub fn select() -> Result<Option<Pick>> {
     SELECTING
@@ -101,7 +108,7 @@ pub fn select() -> Result<Option<Pick>> {
     if displays.is_empty() {
         return Err(msg("No display is available for area selection"));
     }
-    com_init();
+    let _com = ComScope::enter()?;
     let gpu = Gpu::new()?;
     let (tx, rx) = mpsc::channel();
     let coordinator = Arc::new(Coordinator { finished: AtomicBool::new(false), windows: Mutex::new(Vec::new()), tx });
@@ -173,7 +180,7 @@ fn select_monitor(monitor: isize, gpu: Gpu, coordinator: Arc<Coordinator>) -> Re
     unsafe {
         // Client coords must be physical px to match the WGC frame 1:1, even on a 150% display.
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        com_init();
+        let _com = ComScope::enter()?;
         let hmon = windows::Win32::Graphics::Gdi::HMONITOR(monitor as _);
         let (mr, _) = monitor_info(hmon).ok_or_else(|| msg("No monitor under cursor"))?;
         let (w, h) = (mr.right - mr.left, mr.bottom - mr.top);
@@ -205,9 +212,10 @@ fn select_monitor(monitor: isize, gpu: Gpu, coordinator: Arc<Coordinator>) -> Re
             Some(hinst.into()),
             None,
         )?;
-        crate::ui::exclude_native_window(hwnd);
         coordinator.windows.lock().unwrap().push(hwnd.0 as isize);
         let _window = OverlayWindow { hwnd, coordinator: coordinator.clone() };
+        crate::ui::exclude_native_window(hwnd)
+            .context("Windows could not exclude the area picker. Use Display or Window capture, or restart Oculus")?;
 
         let state = build_state(&gpu, hwnd, &frozen_tex, w as u32, h as u32);
         tracing::info!(monitor, "Area selection drawing resources created");
@@ -221,6 +229,7 @@ fn select_monitor(monitor: isize, gpu: Gpu, coordinator: Arc<Coordinator>) -> Re
         let mut state = state;
         state.snap_rects = snap_rects(mr);
         STATE.with(|s| *s.borrow_mut() = Some(state));
+        let _state = OverlayState;
         if coordinator.finished.load(Ordering::Acquire) {
             return Ok(None);
         }

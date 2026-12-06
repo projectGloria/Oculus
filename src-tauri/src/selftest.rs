@@ -7,6 +7,7 @@
 //!        --kill-at T (hard exit after T wall seconds, without finalizing)
 //!        --stall-writer-ms N / --stall-mixer-ms N (one-time backpressure injection)
 //!        --audio-preflight-delay-ms N (delay the readiness notification, not capture)
+//!        --stall-audio-open-ms N (hold the system endpoint inside its open path)
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -17,7 +18,7 @@ use crate::capture::wgc::Target;
 use crate::encode::mf_writer::Codec;
 use crate::session::{self, Config};
 use crate::sources;
-use crate::util::com_init;
+use crate::util::ComScope;
 use windows::Win32::Foundation::RECT;
 
 pub fn inject_delay(flag: &str) {
@@ -93,7 +94,7 @@ pub fn install_app_driver(app: &tauri::AppHandle) {
                 let deadline = Instant::now() + Duration::from_secs(60);
                 loop {
                     let snapshot = recorder.get();
-                    if !snapshot.recent_recordings.is_empty() {
+                    if !snapshot.recent_outputs.is_empty() {
                         break;
                     }
                     if let Some(error) = snapshot.error {
@@ -152,7 +153,13 @@ pub fn install_app_driver(app: &tauri::AppHandle) {
 }
 
 pub fn run(args: &[String]) -> i32 {
-    com_init();
+    let _com = match ComScope::enter() {
+        Ok(scope) => scope,
+        Err(error) => {
+            eprintln!("Could not initialize COM: {error}");
+            return 1;
+        }
+    };
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let has = |name: &str| args.iter().any(|a| a == name);
     if has("--panic") {
@@ -286,6 +293,15 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let stalled_audio = flag("--stall-audio-open-ms").is_some();
+    if stalled_audio
+        && !matches!(&handle.audio.lock().unwrap().system,
+            crate::audio::wasapi::Status::Failed { message } if message.contains("did not respond"))
+    {
+        eprintln!("The stalled system endpoint did not time out in preflight");
+        handle.stop();
+        return 1;
+    }
     println!("recording {secs}s -> {out} (setup {:?})", t0.elapsed());
 
     let started = Instant::now();
@@ -325,9 +341,31 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
+    let stopping = Instant::now();
     handle.stop();
     let o = match ended {
+        Some(_) if stalled_audio => {
+            eprintln!("Recording ended before Stop in the stalled endpoint test");
+            return 1;
+        }
         Some(o) => o,
+        None if stalled_audio => match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(outcome) if outcome.reason == crate::session::EndReason::User => {
+                println!(
+                    "Stop finalized in {:.0}ms while audio endpoint initialization was stalled",
+                    stopping.elapsed().as_secs_f64() * 1000.0
+                );
+                outcome
+            }
+            Ok(_) => {
+                eprintln!("Recording ended for a reason other than Stop");
+                return 1;
+            }
+            Err(error) => {
+                eprintln!("Stop did not finalize with a stalled audio endpoint: {error}");
+                return 1;
+            }
+        },
         None => rx.recv().expect("session outcome"),
     };
     let f = handle.stats.frames.load(std::sync::atomic::Ordering::Relaxed);

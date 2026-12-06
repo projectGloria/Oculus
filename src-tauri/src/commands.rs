@@ -112,23 +112,26 @@ pub async fn record_window_at_cursor(app: AppHandle) -> Result<()> {
 pub async fn take_screenshot(app: AppHandle) -> Result<String> {
     blocking(move || {
         let rec = app.state::<Recorder>();
-        let r = rec
-            .source(&app)
-            .and_then(|source| {
-                source
-                    .or_else(|| sources::primary_monitor().map(|id| Source::Monitor { id }))
-                    .ok_or_else(|| msg("No source"))
-            })
-            .and_then(|s| {
-                let st = app.state::<SettingsStore>();
-                let set = st.get();
-                screenshot::capture(s.target(), s.crop(), set.cursor, &st.output_dir()?, set.copy_screenshots)
-            });
-        let r = r.map(|p| p.to_string_lossy().into_owned());
-        rec.set_shot(&app, &r);
-        if let Some(warning) = app.state::<SettingsStore>().warning() {
-            rec.set_notice(&app, Some(warning));
-        }
+        let mut notice = None;
+        let r = (|| {
+            let (source, source_warning) = rec.source()?;
+            notice = source_warning;
+            let source = source
+                .or_else(|| sources::primary_monitor().map(|id| Source::Monitor { id }))
+                .ok_or_else(|| msg("No source"))?;
+            let st = app.state::<SettingsStore>();
+            let set = st.get();
+            let (dir, warning) = st.resolve_output_dir(&set)?;
+            if let Some(warning) = warning {
+                notice = Some(match notice.take() {
+                    Some(source_warning) => format!("{source_warning} {warning}"),
+                    None => warning,
+                });
+            }
+            screenshot::capture(source.target(), source.crop(), set.cursor, &dir, set.copy_screenshots)
+                .map(|p| p.to_string_lossy().into_owned())
+        })();
+        rec.set_shot(&app, &r, notice);
         r
     })
     .await
@@ -144,12 +147,11 @@ pub fn region_shot(app: &AppHandle) -> Result<Option<String>> {
     let Some(pick) = region::select()? else { return Ok(None) };
     let st = app.state::<SettingsStore>();
     let (gpu, tex) = &pick.frozen.0;
-    let r = screenshot::save(gpu, tex, Some(pick.rect), &st.output_dir()?, st.get().copy_screenshots)
+    let settings = st.get();
+    let (dir, warning) = st.resolve_output_dir(&settings)?;
+    let r = screenshot::save(gpu, tex, Some(pick.rect), &dir, settings.copy_screenshots)
         .map(|p| p.to_string_lossy().into_owned());
-    app.state::<Recorder>().set_shot(app, &r);
-    if let Some(warning) = st.warning() {
-        app.state::<Recorder>().set_notice(app, Some(warning));
-    }
+    app.state::<Recorder>().set_shot(app, &r, warning);
     r.map(Some)
 }
 
@@ -178,18 +180,16 @@ pub fn hide_to_tray(app: AppHandle) {
 
 #[tauri::command]
 pub async fn reveal(app: AppHandle, path: String) -> Result<()> {
-    blocking(move || {
-        let dir = app.state::<SettingsStore>().output_dir()?;
-        let path = crate::shell::output_file(&dir, std::path::Path::new(&path))?;
-        crate::shell::reveal_file(path)
-    })
-    .await
+    blocking(move || crate::shell::reveal_file(saved_path(&app, &path)?)).await
 }
 
 #[tauri::command]
-pub fn open_output_dir(store: State<SettingsStore>) -> Result<()> {
-    std::process::Command::new("explorer").arg(store.output_dir()?).spawn()?;
-    Ok(())
+pub async fn open_output_dir(app: AppHandle) -> Result<()> {
+    blocking(move || {
+        std::process::Command::new("explorer").arg(app.state::<SettingsStore>().output_dir()?).spawn()?;
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]

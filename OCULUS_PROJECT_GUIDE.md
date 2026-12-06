@@ -140,10 +140,10 @@ Video encoding uses the chosen source's live content. Freezing the desktop durin
 | Microphone | Captures the selected input endpoint | No level meter or noise processing yet |
 | Device selection | Specific device or Default | Physical unplug/Bluetooth scenarios need additional testing |
 | Default changes | Follows the relevant Windows default endpoint and retries reopening | Tested notification logic is not a substitute for all hardware switch tests |
-| Gains | Approximately −∞ to +6 dB with a 0 dB detent and double-click reset | Configure gains before recording; live mute is a separate control |
+| Gains | −∞ to +6 dB for system and +30 dB for mic, with a 0 dB detent and double-click reset | Configure gains before recording; live mute is a separate control |
 | Live mute | Independent system/mic mute in the record bar | Capture remains active until Stop; mute silences saved audio |
 | Output | One mixed stereo AAC stream, 48 kHz, configured for 192 kbps | Separate system/mic tracks are missing |
-| Mixing | Places packets on a common timeline, fills silence, drops excessive overlap | Hard clipping remains; limiter and gradual drift resampling are planned |
+| Mixing | Places packets on a common timeline, fills silence, drops excessive overlap | A peak limiter (no look-ahead) replaces hard clipping; gradual drift resampling is planned |
 
 Recording one application window does not automatically isolate that application's sound. Other sound on the selected playback endpoint can be included.
 
@@ -151,16 +151,15 @@ Recording one application window does not automatically isolate that application
 
 PNG screenshots can capture the selected display/window/area. Area screenshots save the frozen pixels shown in the picker. The clipboard option supplies both image data and a file-drop reference. Copy file replaces clipboard contents with the file representation rather than preserving an old image.
 
-A successful screenshot displays a floating preview for approximately five seconds, including when the main panel is closed. Optional shutter sound starts disabled. Preview/card dragging uses the native Shell; complete destination-app drop validation remains pending.
+A successful screenshot displays a floating preview for approximately five seconds, including when the main panel is closed. If Windows rejects capture exclusion, Oculus suppresses the preview and directs you to the saved image in the Library. Optional shutter sound starts disabled. Preview/card dragging uses the native Shell; complete destination-app drop validation remains pending.
 
 Saved-file actions include Open, Show in folder, Copy file, Rename, and Delete. Rename preserves the extension and refuses overwrite. Delete is permanent after confirmation; there is no Recycle Bin or undo implementation. Missing thumbnails leave file actions usable with a fallback icon.
 
-The card describes the latest remembered output. Expand **Recent recordings** in the panel
-for the last ten completed or retained partial recordings, newest first, with thumbnails and
-the same file actions. Rust owns this bounded list, so hiding to the tray and recreating the
-panel preserves it. Rename and delete update the list and latest-save card together.
-Screenshots do not evict recordings. The list clears on app exit; persistence across restarts
-remains future work. File actions still require membership in the current output folder.
+The latest-save card describes the most recent output. The **Session Library** shows up to
+ten recordings and screenshots, including retained partial recordings, newest first.
+Rust owns the list across tray and panel transitions. Rename and delete update the list and
+latest-save card together. The list clears on app exit. File actions require a remembered
+output in the current output folder.
 
 Local validation on 2026-10-28: four history regression tests cover bounds/order, partial files,
 authorization, duplicate paths, and rename/delete propagation. The suite passed 67 Rust tests
@@ -246,7 +245,7 @@ These are factory defaults from the Rust settings structure. Your saved preferen
 | Capture cursor | On | Effects are not implemented |
 | System sound | On | Default playback endpoint |
 | Microphone | Off | Default input endpoint when enabled |
-| System/mic gain | 1.0, displayed as 0 dB | Approximately 2.0 maximum gain |
+| System/mic gain | 1.0, displayed as 0 dB | System up to +6 dB, mic up to +30 dB for quiet headsets; a peak limiter prevents clipping |
 | Copy screenshots | On | Image plus file-drop data |
 | Screenshot sound | Off | Optional synthesized shutter |
 | Launch at login | Off | Starts in the tray when enabled |
@@ -329,9 +328,9 @@ Release builds use a fail-stop panic policy (`panic = "abort"`). A panic report/
 
 Video and audio use QPC timestamps in 100-nanosecond units. The first accepted video frame establishes the timeline origin. Pre-roll audio is discarded or trimmed. The clock retains all pause intervals so late packets are mapped through the correct pauses.
 
-The mixer uses a 48 kHz stereo timeline and emits approximately 100 ms behind the clock to allow packet arrival jitter. Differences within roughly 20 ms are absorbed by normal appending. Larger gaps insert silence; excessive overlaps are dropped. These corrections can still warrant audible-quality investigation.
+The mixer uses a 48 kHz stereo timeline and emits approximately 100 ms behind the clock to allow packet arrival jitter. Differences within roughly 20 ms are absorbed by normal appending. Larger gaps remain implicit until the mixer emits silence, and excessive overlaps are dropped. Flagged timestamps and packets implausibly ahead of the session clock are discarded. These corrections can still warrant audible-quality investigation.
 
-Stop freezes the clock immediately. Teardown then closes capture, stops/joins audio workers, drains accepted media, checks overload, completes the final video sample, pads any remaining audio endpoint gap, and attempts finalization.
+Stop freezes the clock immediately. Teardown closes capture and asks audio workers to stop. The mixer drains and closes its input queue so a blocked WASAPI worker cannot delay the writer or affect a later session. One worker per audio source can be outstanding at a time. Teardown drains accepted media, checks overload, completes the final video sample, pads audio to the video endpoint, and attempts finalization.
 
 ### 6.5 Files, shutdown, and backpressure
 
@@ -419,7 +418,7 @@ Separate tracks, meters, limiting, microphone processing, and gradual resampling
 
 Implemented the shared output card, native Shell thumbnails, size/duration metadata, authorized saved-file commands, no-overwrite rename, confirmed permanent Delete, image/file clipboard formats, floating screenshot preview, optional sound, and native drag initiation.
 
-File access resolves canonical paths within the current output folder. Open/Copy/Rename/Delete additionally require an output remembered by the recorder. Native Shell item APIs handle commas/Unicode without constructing an Explorer selection command string. Browser checks cover click versus drag threshold and keyboard activation; actual cross-app drop acceptance remains open.
+File access resolves canonical paths within the current output folder. All saved-file actions require an output remembered by the recorder. Native Shell item APIs handle commas/Unicode without constructing an Explorer selection command string. Browser checks cover click versus drag threshold and keyboard activation; actual cross-app drop acceptance remains open.
 
 ### 7.4 Source selection, area controls, and interface
 
@@ -447,8 +446,10 @@ This is the project's consolidated change log. Detailed behavior and evidence ap
 
 | Version/state | Changes |
 | --- | --- |
+| Unreleased — quiet microphones | Mic volume reaches +30 dB instead of +6 dB, and a peak limiter replaces hard clipping on the mix |
 | Unreleased — startup reliability | Drain media during audio preflight, reproduce delayed readiness in debug builds, verify the regression, and retain stress-run environment/storage evidence |
-| Unreleased — recent recordings | Expandable last-ten recording list for the current app session, including partial outputs, thumbnails, file actions, and synchronized rename/delete |
+| Unreleased — session library | The ten newest recordings and screenshots, including partial recordings, with thumbnails, file actions, and synchronized rename/delete |
+| Unreleased — audit fixes | Stop finalizes with stalled WASAPI calls, invalid audio timestamps are discarded, and mixer gaps use no sample storage. Capture-exclusion failures have user guidance, output folder fallback notices are scoped to each capture, and installer version drift fails the standard check. |
 | Unreleased — timing reliability | Constant frame grid for H.264, independently pooled GPU repeats, Stop-time clock freeze, aligned final frame/audio endpoint, encoder-write diagnostics and repeated/long resource checks |
 | Unreleased — recording safety | Interrupted H.264 retention, coordinated exit/finalization, bounded buffers, device recovery and preserved partial output |
 | Unreleased — files and screenshots | Saved-output cards/actions, screenshot preview, optional shutter sound, native file dragging and image/file clipboard formats |
@@ -488,6 +489,11 @@ New diagnostics record slow writes, maximum write durations, written/timeline en
 These are the latest retained results, not a new rerun performed solely to write this guide.
 
 ### 9.1 Checks recorded as passing
+
+On 2026-12-06, the audit regression held the system audio worker in endpoint initialization for 60 seconds. Stop finalized in 77 ms. FFmpeg decoded the 1920 x 1080 H.264/AAC file, with 13.017 seconds of video and 13.035 seconds of audio. Neither media queue rejected a packet. The complete H.264/HEVC verifier passed, including replay and shutdown. The locked Rust suite passed 77 tests with one interactive Explorer test ignored, and all 18 frontend tests passed.
+
+WebView2 checks confirmed maximize and restore state and labels, arrow navigation, Tab closure, and focus after Escape. Two region picker windows reported `WDA_EXCLUDEFROMCAPTURE` and both selections cancelled cleanly. A separate cropped screenshot measured 321 x 187 pixels.
+
 
 | Check | Result |
 | --- | --- |
@@ -680,7 +686,7 @@ This section groups the unfinished product work. It includes partially completed
 | Feedback | Mic peak/RMS meter and useful pre-recording mic test |
 | Editing | Separate system/mic AAC tracks, possibly an optional mixed track |
 | Routing | Per-app/process-tree loopback for window recording |
-| Mixing | Limiter/soft-knee processing instead of only hard clipping; gradual drift correction if measurements warrant it |
+| Mixing | Gradual drift correction if measurements warrant it |
 | Microphone processing | Noise suppression, gate/expander, verified mono-to-stereo centering |
 | Monitoring/control | Mic monitoring, push-to-talk |
 | Other output | Audio-only mode, selectable AAC bitrate, investigation of lossless/alternate audio containers/codecs |
@@ -705,7 +711,7 @@ Whole-window snapping and Shift-square drawing already exist. Their broader vali
 
 Planned screenshot work includes JPEG/WebP options, delayed capture, optional transparent window corners/shadows, annotation/crop/blur tools, scrolling capture, OCR to clipboard, HDR-aware output, and device caching.
 
-PNG already uses fast compression and adaptive filtering. A repeatable 4K speed/quality benchmark and clipboard-latency evaluation remain. Sound and drag initiation exist; actual drag destination acceptance is pending. The session's last ten recordings are available in the panel; persistence across restarts remains open.
+PNG already uses fast compression and adaptive filtering. A repeatable 4K speed/quality benchmark and clipboard-latency evaluation remain. Sound and drag initiation exist; actual drag destination acceptance is pending. The session's ten newest recordings and screenshots are available in the Library. Persistence across restarts remains open.
 
 ### 11.5 Daily-use interface and workflows
 
@@ -880,7 +886,7 @@ Use disposable output filenames. Other debug flags include window/region selecti
 | Frontend build | `dist/` |
 | Launch-at-login entry | Current user's `Software\Microsoft\Windows\CurrentVersion\Run` value named Oculus |
 
-Open, Copy, Rename, Delete, Details, and Drag validate remembered outputs and canonical membership in the current output folder. Reveal validates the canonical file against that folder. Changing the folder intentionally prevents old card links from authorizing files in the former folder. Open older files from their original folder in Explorer.
+Open, Copy, Rename, Delete, Details, Drag, and Reveal validate remembered outputs and canonical membership in the current output folder. Changing the folder intentionally prevents old card links from authorizing files in the former folder. Open older files from their original folder in Explorer.
 
 ### 14.2 Privacy and security model
 

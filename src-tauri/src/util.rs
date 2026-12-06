@@ -42,14 +42,6 @@ impl Drop for ComScope {
     }
 }
 
-/// Joins the MTA on the calling thread. Every worker that touches COM calls this first;
-/// RPC_E_CHANGED_MODE (thread already STA) is harmless for the free-threaded APIs we use.
-pub fn com_init() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-}
-
 /// QPC in 100ns units: the shared time base of WGC `SystemRelativeTime` and WASAPI
 /// `u64QPCPosition`, which is what lets audio and video sync without a separate clock.
 pub fn qpc_now() -> i64 {

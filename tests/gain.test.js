@@ -10,5 +10,5 @@ test("decibel controls preserve unity, mute and logarithmic gain", () => {
   assert.equal(formatGain(1), "0.0 dB");
   assert.equal(formatGain(2), "+6.0 dB");
   assert.equal(formatGain(0.5), "-6.0 dB");
-  for (const db of [-40, -20, -6, 0, 6]) assert.ok(Math.abs(gainToDb(dbToGain(db)) - db) < 1e-6);
+  for (const db of [-40, -20, -6, 0, 6, 24, 30]) assert.ok(Math.abs(gainToDb(dbToGain(db)) - db) < 1e-6);
 });

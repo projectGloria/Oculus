@@ -63,7 +63,7 @@ pub struct Snapshot {
     pub last_saved: Option<String>,
     pub saved_output: Option<SavedOutput>,
     pub last_screenshot: Option<SavedOutput>,
-    pub recent_recordings: Vec<SavedOutput>,
+    pub recent_outputs: Vec<SavedOutput>,
     pub error: Option<String>,
     pub audio: crate::audio::wasapi::Health,
     pub system_muted: bool,
@@ -71,6 +71,7 @@ pub struct Snapshot {
     pub hotkey_errors: Vec<String>,
     pub hotkeys: crate::hotkeys::Hotkeys,
     pub notice: Option<String>,
+    pub panel_capture_warning: Option<String>,
 }
 
 #[derive(Default)]
@@ -92,9 +93,10 @@ struct Inner {
     last_saved: Option<String>,
     saved_output: Option<SavedOutput>,
     last_screenshot: Option<SavedOutput>,
-    recent_recordings: Vec<SavedOutput>,
+    recent_outputs: Vec<SavedOutput>,
     error: Option<String>,
     notice: Option<String>,
+    panel_capture_warning: Option<String>,
     hotkey_errors: Vec<String>,
     hotkeys: crate::hotkeys::Hotkeys,
     last_encoder: Option<String>,
@@ -105,10 +107,13 @@ struct Inner {
 }
 
 impl Inner {
-    fn remember_recording(&mut self, saved: SavedOutput) {
-        self.recent_recordings.retain(|entry| entry.path != saved.path);
-        self.recent_recordings.insert(0, saved.clone());
-        self.recent_recordings.truncate(10);
+    fn remember_output(&mut self, saved: SavedOutput) {
+        if saved.kind == "screenshot" {
+            self.last_screenshot = Some(saved.clone());
+        }
+        self.recent_outputs.retain(|entry| entry.path != saved.path);
+        self.recent_outputs.insert(0, saved.clone());
+        self.recent_outputs.truncate(10);
         self.last_saved = Some(saved.path.clone());
         self.saved_output = Some(saved);
     }
@@ -123,7 +128,7 @@ impl Inner {
                 }
             }
         }
-        self.recent_recordings.retain_mut(|saved| {
+        self.recent_outputs.retain_mut(|saved| {
             if saved.path != old {
                 return true;
             }
@@ -178,7 +183,7 @@ impl Recorder {
             last_saved: i.last_saved.clone(),
             saved_output: i.saved_output.clone(),
             last_screenshot: i.last_screenshot.clone(),
-            recent_recordings: i.recent_recordings.clone(),
+            recent_outputs: i.recent_outputs.clone(),
             error: i.error.clone(),
             audio: i
                 .session
@@ -190,6 +195,7 @@ impl Recorder {
             system_muted: i.session.as_ref().is_some_and(|s| s.audio_controls.system_muted.load(Ordering::Relaxed)),
             mic_muted: i.session.as_ref().is_some_and(|s| s.audio_controls.mic_muted.load(Ordering::Relaxed)),
             notice: i.notice.clone(),
+            panel_capture_warning: i.panel_capture_warning.clone(),
         }
     }
 
@@ -224,19 +230,16 @@ impl Recorder {
         Ok(())
     }
 
-    pub fn source(&self, app: &AppHandle) -> Result<Option<Source>> {
+    pub fn source(&self) -> Result<(Option<Source>, Option<String>)> {
         let (source, identity) = {
             let i = self.inner.lock().unwrap();
             (i.source.clone(), i.identity.clone())
         };
         match (source, identity) {
-            (Some(source), Some(identity)) => identity.resolve(&source).map(|(source, warning)| {
-                if warning.is_some() {
-                    self.set_notice(app, warning);
-                }
-                Some(source)
-            }),
-            (source, _) => Ok(source),
+            (Some(source), Some(identity)) => {
+                identity.resolve(&source).map(|(source, warning)| (Some(source), warning))
+            }
+            (source, _) => Ok((source, None)),
         }
     }
 
@@ -265,14 +268,30 @@ impl Recorder {
         self.emit(app, &i);
     }
 
-    pub fn set_shot(&self, app: &AppHandle, r: &Result<String>) {
+    pub fn set_panel_capture_warning(&self, app: &AppHandle, warning: Option<String>) {
         let mut i = self.inner.lock().unwrap();
+        i.panel_capture_warning = warning;
+        self.emit(app, &i);
+    }
+
+    pub fn warn_screenshot_preview(&self, app: &AppHandle) {
+        let mut i = self.inner.lock().unwrap();
+        let warning = "Windows could not exclude the screenshot preview. Open the saved image from the Library.";
+        i.notice = Some(i.notice.take().map_or_else(|| warning.into(), |notice| format!("{notice} {warning}")));
+        self.emit(app, &i);
+    }
+
+    pub fn set_shot(&self, app: &AppHandle, r: &Result<String>, notice: Option<String>) {
+        let mut i = self.inner.lock().unwrap();
+        i.notice = notice;
         match r {
             Ok(p) => {
-                i.last_saved = Some(p.clone());
-                let saved = SavedOutput { path: p.clone(), kind: "screenshot", duration_ms: None, complete: true };
-                i.last_screenshot = Some(saved.clone());
-                i.saved_output = Some(saved);
+                i.remember_output(SavedOutput {
+                    path: p.clone(),
+                    kind: "screenshot",
+                    duration_ms: None,
+                    complete: true,
+                });
                 i.error = None;
             }
             Err(e) => i.error = Some(e.to_string()),
@@ -290,10 +309,8 @@ impl Recorder {
     /// Webviews can operate only on outputs remembered by the recorder, never arbitrary paths.
     pub fn saved_output(&self, path: &str) -> Result<SavedOutput> {
         let i = self.inner.lock().unwrap();
-        i.saved_output
+        i.recent_outputs
             .iter()
-            .chain(i.last_screenshot.iter())
-            .chain(i.recent_recordings.iter())
             .find(|s| s.path == path)
             .cloned()
             .ok_or_else(|| msg("This file is no longer a remembered saved output"))
@@ -321,7 +338,7 @@ impl Recorder {
         i.pending_replays -= 1;
         match &result {
             Ok(saved) => {
-                i.remember_recording(saved.clone());
+                i.remember_output(saved.clone());
                 i.error = None;
                 i.notice = Some("Replay saved".into());
             }
@@ -391,16 +408,21 @@ impl Recorder {
             let store = app.state::<SettingsStore>();
             let identity = sources::Identity::capture(&source)?;
             let s = store.get();
-            let dir = store.output_dir()?;
-            if output_notice.is_none() {
-                output_notice = store.warning();
+            let (dir, warning) = store.resolve_output_dir(&s)?;
+            if let Some(warning) = warning {
+                output_notice = Some(match output_notice.take() {
+                    Some(notice) => format!("{notice} {warning}"),
+                    None => warning,
+                });
             }
             let free = available_bytes(&dir)?;
             if free < DISK_STOP_BYTES {
                 return Err(msg("Less than 200 MB free in the recording folder. Free disk space before recording."));
             }
             if free < DISK_WARN_BYTES {
-                output_notice = Some("Low disk space: less than 2 GB free in the recording folder.".into());
+                let warning = "Low disk space: less than 2 GB free in the recording folder.";
+                output_notice =
+                    Some(output_notice.take().map_or_else(|| warning.into(), |notice| format!("{notice} {warning}")));
             }
             let buffer = replay.then(|| crate::replay::Buffer::new(&dir, s.replay_seconds)).transpose()?;
             let (path, reservation) = if let Some(buffer) = &buffer {
@@ -623,7 +645,7 @@ impl Recorder {
         } else {
             match o.result {
                 Ok(()) => {
-                    i.remember_recording(SavedOutput {
+                    i.remember_output(SavedOutput {
                         path: o.path.to_string_lossy().into_owned(),
                         kind: "recording",
                         duration_ms: Some(o.duration_ms),
@@ -635,7 +657,7 @@ impl Recorder {
                     }
                 }
                 Err(e) => {
-                    i.remember_recording(SavedOutput {
+                    i.remember_output(SavedOutput {
                         path: o.path.to_string_lossy().into_owned(),
                         kind: "recording",
                         duration_ms: Some(o.duration_ms),
@@ -745,23 +767,22 @@ mod tests {
         let recorder = Recorder::default();
         {
             let mut i = recorder.inner.lock().unwrap();
-            i.saved_output = Some(SavedOutput {
-                path: "C:/out/video.mp4".into(),
-                kind: "recording",
-                duration_ms: Some(1500),
-                complete: true,
-            });
-            i.last_screenshot = Some(SavedOutput {
-                path: "C:/out/shot.png".into(),
-                kind: "screenshot",
-                duration_ms: None,
-                complete: true,
-            });
+            i.remember_output(shot("C:/out/first.png"));
+            i.remember_output(shot("C:/out/second.png"));
+            i.remember_output(recording("C:/out/video.mp4", true));
         }
         assert_eq!(recorder.saved_output("C:/out/video.mp4").unwrap().duration_ms, Some(1500));
-        assert!(recorder.saved_output("C:/out/shot.png").is_ok());
+        assert!(recorder.saved_output("C:/out/first.png").is_ok());
+        assert!(recorder.saved_output("C:/out/second.png").is_ok());
+        let snapshot = recorder.get();
+        assert_eq!(snapshot.recent_outputs.len(), 3);
+        assert_eq!(snapshot.last_screenshot.unwrap().path, "C:/out/second.png");
         assert!(recorder.saved_output("C:/out/other.mp4").is_err());
         assert!(recorder.saved_output("C:/out/../private.exe").is_err());
+    }
+
+    fn shot(path: &str) -> SavedOutput {
+        SavedOutput { path: path.into(), kind: "screenshot", duration_ms: None, complete: true }
     }
 
     fn recording(path: &str, complete: bool) -> SavedOutput {
@@ -769,29 +790,25 @@ mod tests {
     }
 
     #[test]
-    fn recent_recordings_are_bounded_newest_first_and_authorized() {
+    fn recent_outputs_are_bounded_newest_first_and_authorized() {
         let recorder = Recorder::default();
         {
             let mut i = recorder.inner.lock().unwrap();
             for n in 0..12 {
-                i.remember_recording(recording(&format!("C:/out/{n}.mp4"), n != 11));
+                i.remember_output(recording(&format!("C:/out/{n}.mp4"), n != 11));
             }
-            // A screenshot replaces the latest card without losing video history.
-            i.saved_output = Some(SavedOutput {
-                path: "C:/out/shot.png".into(),
-                kind: "screenshot",
-                duration_ms: None,
-                complete: true,
-            });
+            i.remember_output(shot("C:/out/shot.png"));
         }
         let snapshot = recorder.get();
-        assert_eq!(snapshot.recent_recordings.len(), 10);
-        assert_eq!(snapshot.recent_recordings[0].path, "C:/out/11.mp4");
-        assert!(!snapshot.recent_recordings[0].complete);
-        assert_eq!(snapshot.recent_recordings[9].path, "C:/out/2.mp4");
-        assert!(recorder.saved_output("C:/out/2.mp4").is_ok());
+        assert_eq!(snapshot.recent_outputs.len(), 10);
+        assert_eq!(snapshot.recent_outputs[0].path, "C:/out/shot.png");
+        assert_eq!(snapshot.recent_outputs[1].path, "C:/out/11.mp4");
+        assert!(!snapshot.recent_outputs[1].complete);
+        assert_eq!(snapshot.recent_outputs[9].path, "C:/out/3.mp4");
+        assert!(recorder.saved_output("C:/out/3.mp4").is_ok());
+        assert!(recorder.saved_output("C:/out/2.mp4").is_err());
         assert!(recorder.saved_output("C:/out/1.mp4").is_err());
-        assert_eq!(serde_json::to_value(snapshot).unwrap()["recentRecordings"].as_array().unwrap().len(), 10);
+        assert_eq!(serde_json::to_value(snapshot).unwrap()["recentOutputs"].as_array().unwrap().len(), 10);
     }
 
     #[test]
@@ -799,7 +816,7 @@ mod tests {
         let recorder = Recorder::default();
         {
             let mut i = recorder.inner.lock().unwrap();
-            i.remember_recording(recording("old.mp4", true));
+            i.remember_output(recording("old.mp4", true));
             i.update_output("old.mp4", Some("new.mp4".into()));
         }
         assert!(recorder.saved_output("old.mp4").is_err());
@@ -811,7 +828,7 @@ mod tests {
         }
         assert!(recorder.saved_output("new.mp4").is_err());
         let snapshot = recorder.get();
-        assert!(snapshot.recent_recordings.is_empty());
+        assert!(snapshot.recent_outputs.is_empty());
         assert!(snapshot.saved_output.is_none());
         assert!(snapshot.last_saved.is_none());
     }
@@ -819,23 +836,23 @@ mod tests {
     #[test]
     fn remembering_a_recording_does_not_duplicate_its_path() {
         let mut i = Inner::default();
-        i.remember_recording(recording("one.mp4", false));
-        i.remember_recording(recording("two.mp4", true));
-        i.remember_recording(recording("one.mp4", true));
-        assert_eq!(i.recent_recordings.len(), 2);
-        assert_eq!(i.recent_recordings[0].path, "one.mp4");
-        assert!(i.recent_recordings[0].complete);
+        i.remember_output(recording("one.mp4", false));
+        i.remember_output(recording("two.mp4", true));
+        i.remember_output(recording("one.mp4", true));
+        assert_eq!(i.recent_outputs.len(), 2);
+        assert_eq!(i.recent_outputs[0].path, "one.mp4");
+        assert!(i.recent_outputs[0].complete);
     }
 
     #[test]
     fn editing_history_preserves_a_different_latest_output() {
         let mut i = Inner::default();
-        i.remember_recording(recording("older.mp4", true));
-        i.remember_recording(recording("latest.mp4", true));
+        i.remember_output(recording("older.mp4", true));
+        i.remember_output(recording("latest.mp4", true));
         i.update_output("older.mp4", Some("renamed.mp4".into()));
-        assert_eq!(i.recent_recordings[1].path, "renamed.mp4");
+        assert_eq!(i.recent_outputs[1].path, "renamed.mp4");
         i.update_output("renamed.mp4", None);
-        assert_eq!(i.recent_recordings.len(), 1);
+        assert_eq!(i.recent_outputs.len(), 1);
         assert_eq!(i.saved_output.as_ref().unwrap().path, "latest.mp4");
         assert_eq!(i.last_saved.as_deref(), Some("latest.mp4"));
     }

@@ -9,6 +9,9 @@ use crate::encode::mf_writer::Codec;
 use crate::error::Result;
 use crate::util::reserve_output;
 
+/// +30 dB, the top of the mic slider (`MAX_MIC_DB` in `src/gain.js`).
+const MAX_MIC_GAIN: f32 = 31.622_777;
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Quality {
@@ -128,7 +131,7 @@ impl Settings {
         }
         self.custom_bitrate_mbps = self.custom_bitrate_mbps.map(|value| value.clamp(2, 150));
         self.system_gain = if self.system_gain.is_finite() { self.system_gain.clamp(0.0, 2.0) } else { 1.0 };
-        self.mic_gain = if self.mic_gain.is_finite() { self.mic_gain.clamp(0.0, 2.0) } else { 1.0 };
+        self.mic_gain = if self.mic_gain.is_finite() { self.mic_gain.clamp(0.0, MAX_MIC_GAIN) } else { 1.0 };
         self
     }
 }
@@ -137,7 +140,7 @@ impl Settings {
 pub struct SettingsStore {
     path: PathBuf,
     current: Mutex<Settings>,
-    warning: Mutex<Option<String>>,
+    startup_warning: Option<String>,
     fallback_dir: PathBuf,
 }
 
@@ -150,15 +153,15 @@ impl SettingsStore {
         if s.output_dir.is_empty() {
             s.output_dir = fallback_dir.to_string_lossy().into_owned();
         }
-        Self { path, current: Mutex::new(s.sanitized()), warning: Mutex::new(warning), fallback_dir }
+        Self { path, current: Mutex::new(s.sanitized()), startup_warning: warning, fallback_dir }
     }
 
     pub fn get(&self) -> Settings {
         self.current.lock().unwrap().clone()
     }
 
-    pub fn warning(&self) -> Option<String> {
-        self.warning.lock().unwrap().clone()
+    pub fn startup_warning(&self) -> Option<String> {
+        self.startup_warning.clone()
     }
 
     #[cfg(debug_assertions)]
@@ -204,17 +207,21 @@ impl SettingsStore {
     }
 
     pub fn output_dir(&self) -> Result<PathBuf> {
-        let dir = PathBuf::from(self.get().output_dir);
+        self.resolve_output_dir(&self.get()).map(|(dir, _)| dir)
+    }
+
+    pub fn resolve_output_dir(&self, settings: &Settings) -> Result<(PathBuf, Option<String>)> {
+        let dir = PathBuf::from(&settings.output_dir);
         match writable_dir(&dir) {
-            Ok(()) => Ok(dir),
+            Ok(()) => Ok((dir, None)),
             Err(e) if dir != self.fallback_dir => {
                 writable_dir(&self.fallback_dir)?;
-                *self.warning.lock().unwrap() = Some(format!(
+                let warning = format!(
                     "Output folder {} is unavailable ({e}). Saving to {} instead.",
                     dir.display(),
                     self.fallback_dir.display()
-                ));
-                Ok(self.fallback_dir.clone())
+                );
+                Ok((self.fallback_dir.clone(), Some(warning)))
             }
             Err(e) => Err(e.into()),
         }
@@ -302,10 +309,12 @@ mod tests {
         assert_eq!(invalid.fps, 30);
         assert_eq!(invalid.system_gain, 1.0);
         assert_eq!(invalid.mic_gain, 1.0);
-        let clamped = Settings { fps: 900, system_gain: -1.0, mic_gain: 10.0, ..Settings::default() }.sanitized();
+        let clamped = Settings { fps: 900, system_gain: -1.0, mic_gain: 100.0, ..Settings::default() }.sanitized();
         assert_eq!(clamped.fps, 60);
         assert_eq!(clamped.system_gain, 0.0);
-        assert_eq!(clamped.mic_gain, 2.0);
+        assert_eq!(clamped.mic_gain, MAX_MIC_GAIN);
+        let boosted = Settings { mic_gain: 16.0, ..Settings::default() }.sanitized();
+        assert_eq!(boosted.mic_gain, 16.0);
     }
 
     #[test]
@@ -337,7 +346,7 @@ mod tests {
         let store = SettingsStore {
             path: path.clone(),
             current: Mutex::new(Settings::default()),
-            warning: Mutex::new(None),
+            startup_warning: None,
             fallback_dir: dir.0.clone(),
         };
         assert!(store.set(Settings { version: 2, ..Settings::default() }).is_err());
@@ -387,7 +396,7 @@ mod tests {
         let store = SettingsStore {
             path,
             current: Mutex::new(Settings::default()),
-            warning: Mutex::new(None),
+            startup_warning: None,
             fallback_dir: dir.0.clone(),
         };
         let changed = Settings { mic: true, ..Settings::default() };
@@ -408,13 +417,17 @@ mod tests {
                 output_dir: unavailable.to_string_lossy().into_owned(),
                 ..Settings::default()
             }),
-            warning: Mutex::new(None),
+            startup_warning: None,
             fallback_dir: fallback.clone(),
         };
-        assert_eq!(store.output_dir().unwrap(), fallback);
-        assert!(store.warning().unwrap().contains("Saving to"));
+        let (path, warning) = store.resolve_output_dir(&store.get()).unwrap();
+        assert_eq!(path, fallback);
+        assert!(warning.unwrap().contains("Saving to"));
+        assert!(store.startup_warning().is_none());
+        assert_eq!(std::fs::read(&unavailable).unwrap(), b"keep");
+        std::fs::remove_file(&unavailable).unwrap();
+        assert_eq!(store.resolve_output_dir(&store.get()).unwrap(), (unavailable.clone(), None));
         assert_eq!(PathBuf::from(store.get().output_dir), unavailable);
-        assert_eq!(std::fs::read(unavailable).unwrap(), b"keep");
         assert_eq!(std::fs::read_dir(fallback).unwrap().count(), 0);
     }
 }

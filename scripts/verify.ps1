@@ -74,6 +74,12 @@ try {
     Invoke-Checked $exePath @("--selftest", $preflightPath, "--secs", "3", "--sys", "--mic",
         "--audio-preflight-delay-ms", "5000")
     Assert-Media $preflightPath "h264" 7
+
+    # Leave the real endpoint worker inside its open path longer than preflight and Stop.
+    $stalledEndpointPath = Join-Path $outputDir "stalled-audio-endpoint.mp4"
+    Invoke-Checked $exePath @("--selftest", $stalledEndpointPath, "--secs", "3", "--sys",
+        "--stall-audio-open-ms", "60000")
+    Assert-Media $stalledEndpointPath "h264" 10
     $pausedStopPath = Join-Path $outputDir "stop-while-paused.mp4"
     Invoke-Checked $exePath @("--selftest", $pausedStopPath, "--secs", "3", "--pause", "1,30", "--sys", "--mic")
     Assert-Media $pausedStopPath "h264" 0.5

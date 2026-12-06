@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -15,7 +15,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use crate::encode::mf_writer::{AUDIO_CHANNELS, AUDIO_RATE};
 use crate::error::Result;
 use crate::queue::Sender;
-use crate::util::com_init;
+use crate::util::ComScope;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -124,7 +124,7 @@ impl Drop for RunningClient {
 pub struct Packet {
     pub source: Source,
     /// QPC (100ns) of the first frame in `samples`.
-    pub qpc: i64,
+    pub qpc: Option<i64>,
     /// Interleaved stereo f32 @ 48 kHz.
     pub samples: Vec<f32>,
 }
@@ -135,14 +135,35 @@ pub fn spawn(
     tx: Sender<Packet>,
     stop: Arc<AtomicBool>,
     health: Arc<Mutex<Health>>,
-) -> (JoinHandle<()>, Receiver<()>) {
+) -> Receiver<()> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-    let thread = thread::Builder::new()
+    // At most one outstanding device worker per source, even if a driver never returns.
+    static BUSY: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    let busy = &BUSY[source as usize];
+    if busy.swap(true, Ordering::AcqRel) {
+        health.lock().unwrap().set(
+            source,
+            Status::Failed {
+                message: "The previous audio device is still closing. Try again after it responds.".into(),
+            },
+        );
+        return ready_rx;
+    }
+    struct DeviceSlot(&'static AtomicBool);
+    impl Drop for DeviceSlot {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let slot = DeviceSlot(busy);
+    thread::Builder::new()
         .name(format!("oculus-audio-{source:?}"))
         .spawn(move || {
-            com_init();
+            let _slot = slot;
             let mut ready = Some(ready_tx);
-            if let Err(e) = run(source, device.as_deref(), &tx, &stop, &health, &mut ready) {
+            let result =
+                ComScope::enter().and_then(|_com| run(source, device.as_deref(), &tx, &stop, &health, &mut ready));
+            if let Err(e) = result {
                 health.lock().unwrap().set(source, Status::Failed { message: audio_error(source, &e) });
                 tracing::error!(?source, error = %e, "Audio capture stopped");
             }
@@ -152,7 +173,7 @@ pub fn spawn(
             }
         })
         .expect("spawn audio thread");
-    (thread, ready_rx)
+    ready_rx
 }
 
 fn audio_error(source: Source, error: &crate::error::Error) -> String {
@@ -224,6 +245,13 @@ fn run_endpoint(
 ) -> Result<()> {
     unsafe {
         let Endpoint { source, device } = endpoint;
+        #[cfg(debug_assertions)]
+        if source == Source::System {
+            crate::selftest::inject_delay("--stall-audio-open-ms");
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let flow = if source == Source::System { eRender } else { eCapture };
         let device = match device {
             Some(id) => en.GetDevice(&windows::core::HSTRING::from(id))?,
@@ -255,6 +283,9 @@ fn run_endpoint(
         }
         // 200ms engine buffer; we drain every 5ms so it never comes close to overflowing.
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt.Format, None)?;
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         let _running = RunningClient(client);
@@ -280,7 +311,10 @@ fn run_endpoint(
                     std::slice::from_raw_parts(data as *const f32, n).to_vec()
                 };
                 capture.ReleaseBuffer(frames)?;
-                match tx.try_send(Packet { source, qpc: qpc as i64, samples }) {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                match tx.try_send(Packet { source, qpc: packet_qpc(bflags, qpc), samples }) {
                     Ok(()) => {}
                     Err(TrySendError::Disconnected(_)) => return Ok(()),
                     Err(TrySendError::Full(_)) => return Err(crate::error::msg("Audio capture buffer filled")),
@@ -289,6 +323,13 @@ fn run_endpoint(
         }
     }
     Ok(())
+}
+
+pub(super) fn packet_qpc(flags: u32, qpc: u64) -> Option<i64> {
+    if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0 {
+        return None;
+    }
+    i64::try_from(qpc).ok()
 }
 
 #[cfg(test)]

@@ -663,9 +663,8 @@ Successful target closure is now a neutral notice, separate from errors.
       most editors import multi-track. M
 - [ ] **Per-app audio** for window capture: `ActivateAudioInterfaceAsync` with `AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS`
       (Win10 2004+) → record only the captured app's audio (include process tree). Killer feature vs Snipping Tool. L
-- [ ] **Limiter instead of hard clip**: mixer does `clamp(-1, 1)` → harsh distortion when system + mic sum > 0 dBFS at gain 2×.
-      Add a simple look-ahead limiter or soft-knee compressor on the mix bus. S
-- [x] **Gain in dB** in the UI (slider 0–2 linear is unintuitive; −∞…+6 dB with a 0 dB detent). S
+- [x] **Limiter instead of hard clip**: instant-attack peak limiter on the mix bus, unity below full scale. No look-ahead. S
+- [x] **Gain in dB** in the UI (slider 0–2 linear is unintuitive; −∞…+6 dB, mic up to +30 dB, with a 0 dB detent). S
 - [ ] **Drift correction**: the mixer realigns by zero-filling/dropping beyond 20 ms → can produce an audible click per
       correction. After the 15-min test (§2), if corrections happen regularly, replace with gradual resampling
       (adjust `AUTOCONVERTPCM` isn't controllable → small linear-interp resampler with ±0.1 % ratio). 🔍 M

@@ -158,7 +158,7 @@ fn main() {
                         .action_failed(app.handle(), format!("Could not update launch-at-login setting: {e}"));
                 }
             }
-            let warning = app.state::<SettingsStore>().warning().or(logging_error);
+            let warning = app.state::<SettingsStore>().startup_warning().or(logging_error);
             app.state::<Recorder>().set_notice(app.handle(), warning);
             tray(app)?;
             lifecycle::start(app.handle().clone())?;

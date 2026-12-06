@@ -21,7 +21,7 @@ use crate::clock::Clock;
 use crate::encode::mf_writer::{Codec, VideoConfig};
 use crate::error::{msg, Result, ResultContext};
 use crate::queue;
-use crate::util::{com_init, even, Mta};
+use crate::util::{even, ComScope, Mta};
 
 pub struct Config {
     pub replay: Option<Arc<crate::replay::Buffer>>,
@@ -154,12 +154,11 @@ where
     thread::Builder::new()
         .name("oculus-writer".into())
         .spawn(move || {
-            com_init();
             let path = cfg.path.clone();
             let mut ready = Some(ready_tx);
             let duration = s.clone();
             let buffer = cfg.replay.clone();
-            let result = run(cfg, channels, c, s, health, controls, &mut ready);
+            let result = ComScope::enter().and_then(|_com| run(cfg, channels, c, s, health, controls, &mut ready));
             if let Some(b) = buffer {
                 b.finish();
             }
@@ -297,40 +296,22 @@ fn run(
 
     // ---- audio
     let stop = Arc::new(AtomicBool::new(false));
-    let mut audio_threads = Vec::new();
     let mut audio_ready = Vec::new();
-    if with_audio {
-        if cfg.system_audio {
-            let (thread, ready) = wasapi::spawn(
-                wasapi::Source::System,
-                cfg.system_device.clone(),
-                atx.clone(),
-                stop.clone(),
-                health.clone(),
-            );
-            audio_threads.push(thread);
-            audio_ready.push(ready);
-        }
-        if cfg.mic {
-            let (thread, ready) =
-                wasapi::spawn(wasapi::Source::Mic, cfg.mic_device.clone(), atx.clone(), stop.clone(), health.clone());
-            audio_threads.push(thread);
-            audio_ready.push(ready);
+    let mixer = with_audio.then(|| {
+        for (enabled, source, device) in [
+            (cfg.system_audio, wasapi::Source::System, cfg.system_device),
+            (cfg.mic, wasapi::Source::Mic, cfg.mic_device),
+        ] {
+            if enabled {
+                audio_ready.push(wasapi::spawn(source, device, atx.clone(), stop.clone(), health.clone()));
+            }
         }
         drop(atx);
         let tx = tx.clone();
-        audio_threads.push(mixer::spawn(
-            arx,
-            clock.clone(),
-            cfg.gains,
-            controls,
-            stop.clone(),
-            stats.mixer.clone(),
-            move |pcm, pts| {
-                let _ = tx.try_send(Msg::Audio(pcm, pts));
-            },
-        ));
-    }
+        mixer::spawn(arx, clock.clone(), cfg.gains, controls, stop.clone(), stats.mixer.clone(), move |pcm, pts| {
+            let _ = tx.try_send(Msg::Audio(pcm, pts));
+        })
+    });
     drop(tx);
 
     #[cfg(debug_assertions)]
@@ -394,9 +375,12 @@ fn run(
     // ---- teardown: capture first (no new frames), then audio (mixer flushes), then drain
     clock.finish();
     drop(capture);
-    stop.store(true, Ordering::Relaxed);
-    for t in audio_threads {
-        let _ = t.join();
+    // WASAPI can block inside the driver. Workers own only session-local audio
+    // senders and health. The mixer drains accepted audio and closes its receiver;
+    // a late worker cannot reach the writer or a subsequent session.
+    stop.store(true, Ordering::Release);
+    if let Some(mixer) = mixer {
+        let _ = mixer.join();
     }
     let mut result = loop_result;
     while let Ok(m) = rx.try_recv() {

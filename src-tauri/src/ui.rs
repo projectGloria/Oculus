@@ -8,8 +8,9 @@ use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCL
 
 use crate::recorder::Recorder;
 
-const FULL: (f64, f64) = (400.0, 640.0);
-const COMPACT: (f64, f64) = (370.0, 52.0);
+const FULL: (f64, f64) = (760.0, 540.0);
+const MIN_FULL: (f64, f64) = (680.0, 480.0);
+const COMPACT: (f64, f64) = (244.0, 42.0);
 
 #[derive(Default)]
 pub struct ScreenshotFeedback(std::sync::atomic::AtomicU64);
@@ -56,12 +57,17 @@ pub fn show_screenshot_feedback(app: &AppHandle) {
             .skip_taskbar(true)
             .focused(false)
             .visible(false)
-            .background_color(tauri::window::Color(14, 15, 18, 255))
+            .background_color(tauri::window::Color(11, 12, 16, 255))
             .additional_browser_args(&browser_args())
             .build();
             match built {
                 Ok(win) => {
-                    exclude_from_capture(&win);
+                    if let Err(error) = exclude_from_capture(&win) {
+                        tracing::warn!(%error, "Could not exclude screenshot preview from capture");
+                        let _ = win.destroy();
+                        handle.state::<Recorder>().warn_screenshot_preview(&handle);
+                        return;
+                    }
                     if let (Ok(Some(m)), Ok(size)) = (win.primary_monitor(), win.outer_size()) {
                         let margin = (48.0 * m.scale_factor()) as i32;
                         let _ = win.set_position(tauri::PhysicalPosition::new(
@@ -135,20 +141,25 @@ pub fn show_main(app: &AppHandle) {
     let built = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Oculus")
         .inner_size(w, h)
-        .resizable(false)
-        .maximizable(false)
+        .resizable(!compact)
+        .maximizable(!compact)
         .decorations(false)
         .always_on_top(compact)
-        .background_color(tauri::window::Color(14, 15, 18, 255)) // no white flash before React paints
+        .background_color(tauri::window::Color(11, 12, 16, 255)) // no white flash before React paints
         .additional_browser_args(&browser_args())
         .visible(false)
         .build();
     match built {
         Ok(win) => {
-            exclude_from_capture(&win);
+            let warning = exclude_from_capture(&win).err().map(|error| {
+                tracing::warn!(%error, "Could not exclude Oculus panel from capture");
+                "Windows could not hide Oculus from capture. Send Oculus to the tray before capturing a display or area, or capture a specific window.".into()
+            });
+            app.state::<Recorder>().set_panel_capture_warning(app, warning);
             if compact {
-                dock_top(&win);
+                dock_bottom_right(&win);
             } else {
+                let _ = win.set_min_size(Some(LogicalSize::new(MIN_FULL.0.min(w), MIN_FULL.1.min(h))));
                 let _ = win.center();
             }
             let _ = win.show();
@@ -168,41 +179,53 @@ pub fn hide_to_tray(app: &AppHandle) {
 pub fn set_compact(app: &AppHandle, compact: bool) {
     let Some(win) = app.get_webview_window("main") else { return };
     let (w, h) = if compact { COMPACT } else { panel_size(app) };
-    let _ = win.set_always_on_top(compact);
-    let _ = win.set_size(LogicalSize::new(w, h));
     if compact {
-        dock_top(&win);
+        if win.is_maximized().unwrap_or(false) {
+            let _ = win.unmaximize();
+        }
+        let _ = win.set_min_size(None::<LogicalSize<f64>>);
+        let _ = win.set_resizable(false);
+        let _ = win.set_maximizable(false);
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_size(LogicalSize::new(w, h));
+        dock_bottom_right(&win);
     } else {
+        let _ = win.set_always_on_top(false);
+        let _ = win.set_resizable(true);
+        let _ = win.set_maximizable(true);
+        let _ = win.set_min_size(Some(LogicalSize::new(MIN_FULL.0.min(w), MIN_FULL.1.min(h))));
+        let _ = win.set_size(LogicalSize::new(w, h));
         let _ = win.center();
     }
 }
 
-fn dock_top(win: &WebviewWindow) {
+fn dock_bottom_right(win: &WebviewWindow) {
     if let (Ok(Some(m)), Ok(size)) = (win.current_monitor(), win.outer_size()) {
-        let x = m.position().x + (m.size().width as i32 - size.width as i32) / 2;
-        let _ = win.set_position(tauri::PhysicalPosition::new(x, m.position().y + 12));
+        let area = m.work_area();
+        let margin = (16.0 * m.scale_factor()) as i32;
+        let x = area.position.x + area.size.width as i32 - size.width as i32 - margin;
+        let y = area.position.y + area.size.height as i32 - size.height as i32 - margin;
+        let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
     }
 }
 
 /// WDA_EXCLUDEFROMCAPTURE: the window renders on screen but is blank-skipped by WGC, so the
 /// panel / floating bar never shows up in recordings or screenshots.
-fn exclude_from_capture(win: &WebviewWindow) {
-    if let Ok(h) = win.hwnd() {
-        exclude_native_window(HWND(h.0 as _));
-    }
+fn exclude_from_capture(win: &WebviewWindow) -> crate::error::Result<()> {
+    let h = win.hwnd().map_err(|e| crate::error::msg(e.to_string()))?;
+    exclude_native_window(HWND(h.0 as _))
 }
 
-pub(crate) fn exclude_native_window(hwnd: HWND) {
+pub(crate) fn exclude_native_window(hwnd: HWND) -> crate::error::Result<()> {
     // Debug escape hatch: lets our own --selftest --shot capture the UI for review.
     let debug_override = false;
     #[cfg(debug_assertions)]
     let debug_override = debug_override || std::env::var_os("OCULUS_SHOW_IN_CAPTURE").is_some();
     if !capture_exclusion_enabled(debug_override) {
-        return;
+        return Ok(());
     }
-    unsafe {
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-    }
+    unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)? };
+    Ok(())
 }
 
 fn capture_exclusion_enabled(debug_override: bool) -> bool {

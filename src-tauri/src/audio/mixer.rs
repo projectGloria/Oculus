@@ -24,64 +24,79 @@ fn hns_to_frames(hns: i64) -> i64 {
     (hns as i128 * RATE as i128 / 10_000_000) as i64
 }
 
-/// One source placed on the recording timeline. `buf[0]` is timeline frame `base`.
+/// Audio spans on the recording timeline. Gaps are implicit silence.
 #[derive(Default)]
 pub struct Track {
-    buf: VecDeque<f32>,
+    spans: VecDeque<(i64, VecDeque<f32>)>,
     base: i64,
 }
 
 impl Track {
     fn end(&self) -> i64 {
-        self.base + (self.buf.len() / CH) as i64
+        self.spans.back().map_or(self.base, |(at, samples)| at + (samples.len() / CH) as i64)
     }
 
-    /// Place a packet whose first frame belongs at timeline frame `at`. `emitted` is how far
-    /// the mixer has already output; nothing may land before it.
     pub fn push(&mut self, at: i64, samples: &[f32], emitted: i64) -> (u64, u64) {
-        if self.buf.is_empty() {
-            self.base = self.base.max(emitted);
+        self.base = self.base.max(emitted);
+        let end = self.end();
+        let gap = at - end;
+        let skipped = if gap < -TOLERANCE { (-gap).min((samples.len() / CH) as i64) } else { 0 };
+        let samples = &samples[skipped as usize * CH..];
+        if samples.is_empty() {
+            return (0, skipped as u64);
         }
-        let gap = at - self.end();
-        let mut s = samples;
-        let (mut filled, mut dropped) = (0, 0);
-        if gap > TOLERANCE {
-            // Source was silent (WASAPI loopback emits *nothing* when nothing plays) or
-            // drifted slow: fill the hole so later audio stays aligned with video.
-            self.buf.extend(std::iter::repeat_n(0.0, gap as usize * CH));
-            filled = gap as u64;
-        } else if gap < -TOLERANCE {
-            let skip = ((-gap) as usize * CH).min(s.len());
-            s = &s[skip..];
-            dropped = (skip / CH) as u64;
+        if gap > TOLERANCE || self.spans.is_empty() {
+            let at = if gap > TOLERANCE { at } else { end };
+            self.spans.push_back((at, samples.iter().copied().collect()));
+        } else if let Some((_, tail)) = self.spans.back_mut() {
+            tail.extend(samples.iter().copied());
         }
-        self.buf.extend(s.iter().copied());
-        (filled, dropped)
+        (if gap > TOLERANCE { gap as u64 } else { 0 }, skipped as u64)
     }
 
-    /// Mix `n` frames starting at timeline frame `from` into `out`, zero where missing.
+    /// Mix only spans intersecting this output chunk. Missing frames stay silent.
     pub fn pull_into(&mut self, from: i64, n: usize, out: &mut [f32], gain: f32) {
-        if self.base < from {
-            // Stale data (shouldn't happen given `push` clamps to `emitted`): discard.
-            let stale = (((from - self.base) as usize) * CH).min(self.buf.len());
-            self.buf.drain(..stale);
-            self.base += (stale / CH) as i64;
-            if self.buf.is_empty() {
-                self.base = from;
+        let until = from + n as i64;
+        while let Some((at, samples)) = self.spans.front_mut() {
+            if *at >= until {
+                break;
+            }
+            let frames = (samples.len() / CH) as i64;
+            let skip = (from - *at).clamp(0, frames);
+            let take = (until - *at).min(frames);
+            let lead = (*at - from).max(0) as usize * CH;
+            for (dst, sample) in
+                out[lead..].iter_mut().zip(samples.drain(..take as usize * CH).skip(skip as usize * CH))
+            {
+                *dst += sample * gain;
+            }
+            *at += take;
+            if samples.is_empty() {
+                self.spans.pop_front();
             }
         }
-        let lead = ((self.base - from).max(0) as usize).min(n);
-        let take = (n - lead).min(self.buf.len() / CH);
-        for (i, v) in self.buf.drain(..take * CH).enumerate() {
-            out[lead * CH + i] += v * gain;
-        }
-        if lead == 0 {
-            self.base += take as i64;
-        }
-        if self.buf.is_empty() {
-            self.base = self.base.max(from + n as i64);
-        }
+        self.base = until;
     }
+}
+
+fn packet_position<'a>(clock: &Clock, packet: &'a Packet) -> Option<(i64, &'a [f32])> {
+    let qpc = packet.qpc?;
+    let start = clock.start()?;
+    // Allow normal timestamp granularity, while keeping queued audio close to the session clock.
+    const MAX_FUTURE_HNS: i64 = 1_000_000;
+    if qpc > crate::util::qpc_now() + MAX_FUTURE_HNS {
+        return None;
+    }
+    let skip = hns_to_frames(start.saturating_sub(qpc).max(0)).min((packet.samples.len() / CH) as i64);
+    let samples = &packet.samples[skip as usize * CH..];
+    if samples.is_empty() {
+        return None;
+    }
+    let pts = clock.pts(qpc.max(start))?;
+    if pts > clock.now()? + MAX_FUTURE_HNS {
+        return None;
+    }
+    Some((hns_to_frames(pts), samples))
 }
 
 pub struct Gains {
@@ -111,8 +126,45 @@ pub struct Stats {
     pub overlap_dropped: AtomicU64,
 }
 
-fn emit_until<F>(upto: i64, final_flush: bool, tracks: &mut [Track; 2], emitted: &mut i64, gain: [f32; 2], sink: &mut F)
-where
+/// Peak limiter on the mix: unity below full scale, so only a mix that would have clipped
+/// changes. Both channels share one gain to keep the stereo image. Attack is instant (no
+/// look-ahead) and the gain recovers over about 100ms.
+struct Limiter {
+    gain: f32,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self { gain: 1.0 }
+    }
+}
+
+impl Limiter {
+    const RELEASE: f32 = 1.0 / (RATE as f32 * 0.1);
+
+    fn process(&mut self, mix: &mut [f32]) {
+        for frame in mix.as_chunks_mut::<CH>().0 {
+            let peak = frame.iter().fold(0.0f32, |peak, v| peak.max(v.abs()));
+            self.gain += (1.0 - self.gain) * Self::RELEASE;
+            if peak * self.gain > 1.0 {
+                self.gain = 1.0 / peak;
+            }
+            for v in frame {
+                *v *= self.gain;
+            }
+        }
+    }
+}
+
+fn emit_until<F>(
+    upto: i64,
+    final_flush: bool,
+    tracks: &mut [Track; 2],
+    emitted: &mut i64,
+    gain: [f32; 2],
+    limiter: &mut Limiter,
+    sink: &mut F,
+) where
     F: FnMut(Vec<i16>, i64),
 {
     let minimum = if final_flush { 1 } else { MIN_CHUNK };
@@ -122,6 +174,7 @@ where
         for (track, gain) in tracks.iter_mut().zip(gain) {
             track.pull_into(*emitted, n, &mut mix, gain);
         }
+        limiter.process(&mut mix);
         let pcm = mix.iter().map(|v| (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).collect();
         sink(pcm, *emitted * 10_000_000 / RATE);
         *emitted += n as i64;
@@ -149,18 +202,10 @@ where
             crate::selftest::inject_delay("--stall-mixer-ms");
             let mut tracks = [Track::default(), Track::default()];
             let mut emitted: i64 = 0;
+            let mut limiter = Limiter::default();
             let place = |p: Packet, tracks: &mut [Track; 2], emitted: i64| {
-                let (mut qpc, mut s) = (p.qpc, &p.samples[..]);
-                // Packet straddling the start latch: keep only the part after frame 0.
-                if let Some(start) = clock.start() {
-                    if qpc < start {
-                        let skip = (hns_to_frames(start - qpc) as usize * CH).min(s.len());
-                        s = &s[skip..];
-                        qpc = start;
-                    }
-                }
-                if let Some(pts) = clock.pts(qpc) {
-                    let (filled, dropped) = tracks[p.source as usize].push(hns_to_frames(pts), s, emitted);
+                if let Some((at, samples)) = packet_position(&clock, &p) {
+                    let (filled, dropped) = tracks[p.source as usize].push(at, samples, emitted);
                     if filled != 0 || dropped != 0 {
                         stats.corrections.fetch_add(1, Ordering::Relaxed);
                     }
@@ -181,7 +226,7 @@ where
                 while let Ok(p) = rx.try_recv() {
                     place(p, &mut tracks, emitted);
                 }
-                let final_flush = disconnected || stop.load(Ordering::Relaxed);
+                let final_flush = disconnected || stop.load(Ordering::Acquire);
                 let Some(now) = clock.now() else {
                     if final_flush {
                         break;
@@ -189,8 +234,17 @@ where
                     continue;
                 };
                 if final_flush {
+                    drop(rx);
                     // Final flush right up to "now" so audio doesn't end 100ms before video.
-                    emit_until(hns_to_frames(now), true, &mut tracks, &mut emitted, controls.gains(&gains), &mut sink);
+                    emit_until(
+                        hns_to_frames(now),
+                        true,
+                        &mut tracks,
+                        &mut emitted,
+                        controls.gains(&gains),
+                        &mut limiter,
+                        &mut sink,
+                    );
                     break;
                 }
                 emit_until(
@@ -199,6 +253,7 @@ where
                     &mut tracks,
                     &mut emitted,
                     controls.gains(&gains),
+                    &mut limiter,
                     &mut sink,
                 );
             }
@@ -225,6 +280,39 @@ mod tests {
         assert_eq!(out[0], 1.0);
         assert_eq!(out[1000 * CH], 0.0);
         assert_eq!(out[48_500 * CH], 1.0);
+    }
+
+    #[test]
+    fn flagged_and_implausibly_future_timestamps_are_discarded() {
+        use super::super::wasapi::{packet_qpc, Source};
+        use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR;
+
+        let clock = Clock::default();
+        let start = crate::util::qpc_now() - 1_000_000;
+        clock.video_pts(start);
+        let mut packet = Packet {
+            source: Source::System,
+            qpc: packet_qpc(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32, start as u64),
+            samples: frames(480, 0.5),
+        };
+        assert!(packet_position(&clock, &packet).is_none());
+        packet.qpc = Some(i64::MAX);
+        assert!(packet_position(&clock, &packet).is_none());
+        packet.qpc = packet_qpc(0, start as u64);
+        assert_eq!(packet_position(&clock, &packet), Some((0, packet.samples.as_slice())));
+    }
+
+    #[test]
+    fn large_gap_stores_only_actual_samples() {
+        let mut track = Track::default();
+        track.push(0, &frames(480, 1.0), 0);
+        let at = RATE * 3600;
+        track.push(at, &frames(480, 0.5), 0);
+        assert_eq!(track.spans.iter().map(|(_, samples)| samples.len()).sum::<usize>(), 960 * CH);
+        let mut out = frames(10, 0.0);
+        track.pull_into(at - 5, 10, &mut out, 1.0);
+        assert_eq!(&out[..5 * CH], frames(5, 0.0));
+        assert_eq!(&out[5 * CH..], frames(5, 0.5));
     }
 
     #[test]
@@ -266,15 +354,35 @@ mod tests {
         let mut emitted = 0;
         let mut chunks = Vec::new();
         let mut sink = |pcm: Vec<i16>, pts| chunks.push((pcm, pts));
-        emit_until(1440, false, &mut tracks, &mut emitted, [1.0, 1.0], &mut sink);
-        emit_until(1479, false, &mut tracks, &mut emitted, [1.0, 1.0], &mut sink);
+        emit_until(1440, false, &mut tracks, &mut emitted, [1.0, 1.0], &mut Limiter::default(), &mut sink);
+        emit_until(1479, false, &mut tracks, &mut emitted, [1.0, 1.0], &mut Limiter::default(), &mut sink);
         assert_eq!(emitted, 1440);
-        emit_until(1479, true, &mut tracks, &mut emitted, [1.0, 1.0], &mut sink);
+        emit_until(1479, true, &mut tracks, &mut emitted, [1.0, 1.0], &mut Limiter::default(), &mut sink);
         assert_eq!(emitted, 1479);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[1].0.len(), 39 * CH);
         assert_eq!(chunks[1].1, 300_000);
         assert!(chunks[1].0.iter().all(|&v| v == (0.5 * i16::MAX as f32) as i16));
+    }
+
+    #[test]
+    fn limiter_leaves_audio_below_full_scale_untouched() {
+        let mut mix = vec![0.5, -1.0, 0.25, 1.0];
+        Limiter::default().process(&mut mix);
+        assert_eq!(mix, [0.5, -1.0, 0.25, 1.0]);
+    }
+
+    #[test]
+    fn limiter_scales_boosted_peaks_without_flattening_them_and_recovers() {
+        let mut limiter = Limiter::default();
+        // A loud frame, then a quieter one that plain clamping would flatten to the same value.
+        let mut mix = vec![4.0, 2.0, 2.0, 1.0];
+        limiter.process(&mut mix);
+        assert_eq!(mix[..2], [1.0, 0.5]);
+        assert!((mix[2] - 0.5).abs() < 0.01 && (mix[3] - 0.25).abs() < 0.01);
+        let mut quiet = frames(RATE as usize, 0.5);
+        limiter.process(&mut quiet);
+        assert!((quiet.last().unwrap() - 0.5).abs() < 0.001);
     }
 
     #[test]
@@ -311,15 +419,27 @@ mod tests {
         controls.mic_muted.store(true, Ordering::Relaxed);
         let mut emitted = 0;
         let mut output = Vec::new();
-        emit_until(480, true, &mut tracks, &mut emitted, controls.gains(&gains), &mut |pcm, pts| {
-            output.push((pcm, pts))
-        });
+        emit_until(
+            480,
+            true,
+            &mut tracks,
+            &mut emitted,
+            controls.gains(&gains),
+            &mut Limiter::default(),
+            &mut |pcm, pts| output.push((pcm, pts)),
+        );
         assert!(output[0].0.iter().all(|&sample| sample == 0));
         controls.mic_muted.store(false, Ordering::Relaxed);
         tracks[1].push(480, &vec![0.25; 480 * CH], emitted);
-        emit_until(960, true, &mut tracks, &mut emitted, controls.gains(&gains), &mut |pcm, pts| {
-            output.push((pcm, pts))
-        });
+        emit_until(
+            960,
+            true,
+            &mut tracks,
+            &mut emitted,
+            controls.gains(&gains),
+            &mut Limiter::default(),
+            &mut |pcm, pts| output.push((pcm, pts)),
+        );
         assert_eq!(output[1].1, 100_000);
         assert!(output[1].0.iter().all(|&sample| sample > 0));
     }
